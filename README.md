@@ -2,7 +2,7 @@
 
 用 Go 实现的 **OpenID Connect 接入站（RP）**。登记一个回调地址，即可体验 GinkgoID 登录、用户授权、跨站会话复用，以及接入方退出和授权失效后的行为。
 
-[登记接入](#1-登记接入应用) · [填写配置](#2-填写项目配置) · [启动与验证](#3-启动并验证) · [登录时序](#4-登录时序) · [开发与测试](#开发与测试)
+[登记接入](#1-登记接入应用) · [填写配置](#2-填写项目配置) · [启动与验证](#3-启动并验证) · [登录时序](#4-登录时序) · [协议细节](#5-接入协议细节) · [开发与测试](#开发与测试)
 
 ## 1. 登记接入应用
 
@@ -99,6 +99,39 @@ sequenceDiagram
 ```
 
 Demo 的 **Access Token** 用于复核本站会话和读取 UserInfo，加密保存于本站 SQLite。令牌到期时用 `prompt=none` 尝试静默续期；需要用户交互、OP 会话结束或授权撤回时，用户从首页重新登录。Demo 的退出入口结束本站会话，GinkgoID 的登录状态由 OP 管理。
+
+## 5. 接入协议细节
+
+### 服务发现
+
+用配置中的 HTTPS issuer 请求 `/.well-known/openid-configuration`。文档中的端点地址由实际 Discovery 响应确定，以下路径用于说明各阶段的职责。Demo 要求 issuer 完全匹配，并要求授权、令牌、UserInfo 和 JWKS 端点与 issuer 同源。
+
+| Discovery 字段 | 示例路径 | 调用方与用途 |
+| --- | --- | --- |
+| `authorization_endpoint` | `/authorize` | 浏览器导航，完成 OP 登录及用户授权。 |
+| `token_endpoint` | `/token` | RP 后端凭授权码和 PKCE verifier 换取令牌。 |
+| `jwks_uri` | `/jwks.json` | RP 后端获取公开验签密钥，按 `kid` 处理轮换。 |
+| `userinfo_endpoint` | `/userinfo` | RP 后端携带 Access Token 查询主体和用户名。 |
+
+### 授权与回调
+
+1. 每次登录生成独立的 `state`、`nonce` 和 `code_verifier`，与流程 Cookie 关联。授权请求携带 `response_type=code`、`client_id`、精确登记的 `redirect_uri`、`scope=openid profile`、`state`、`nonce`、`code_challenge` 及 `code_challenge_method=S256`。`code_challenge` 是 verifier 的 SHA-256 摘要经 Base64URL 编码且去掉填充后的结果。
+2. 成功回调携带 `code`、`state`、`iss`。授权失败可以携带 `error`、`state`、`iss`。先验证流程 Cookie、`state` 和 issuer，再原子消费待办。错误、过期或重复回调应回到站内入口重新发起登录。
+3. 授权成功后由后端立即兑换一次性授权码。完成后，浏览器重定向到无授权参数的首页。生产反向代理的日志同样只记路径和状态。
+
+### 换码、身份校验与会话
+
+`POST /token` 使用 `application/x-www-form-urlencoded`，认证采用 `client_secret_basic`。由 OAuth 客户端库对 Client ID 和 Client Secret 完成表单编码及 HTTP Basic 拼装。请求体包含 `grant_type=authorization_code`、`code`、原 `redirect_uri` 和 `code_verifier`，Client Secret 只通过认证请求头发送。
+
+| 校验 | Demo 的处理 |
+| --- | --- |
+| ID Token | 用 JWKS 验证 RS256 签名，核对 `iss`、`aud`、`exp`、`iat` 和原始 `nonce`。如带 `at_hash`，同时核验它与 Access Token 的对应关系。 |
+| UserInfo | 以 `Authorization: Bearer <access_token>` 调用，`sub` 必须与已验证的 ID Token 中的 `sub` 一致。 |
+| 账号关联 | 以 `iss + sub` 为唯一身份键，`sub` 按字符串保存，保留前导零。`preferred_username` 用于展示，可随用户改名而变化。 |
+| 本地会话 | 浏览器持有 `Secure`、`HttpOnly`、`SameSite=Lax` 的会话 Cookie，服务端保存摘要。授权码和 ID Token 在校验完成后丢弃。 |
+| 到期与撤回 | Demo 使用 `openid profile`，静默续期再次走授权码流程。UserInfo 返回授权失效时结束本站会话。 |
+
+### 接入排查
 
 | 遇到的问题 | 优先核对 |
 | --- | --- |
