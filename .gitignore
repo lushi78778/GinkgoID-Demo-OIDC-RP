@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+secrets/
+data/
+backups/
+*.db
+*.db-*
+/ginkgoid-rp
+/bin/
+coverage.out

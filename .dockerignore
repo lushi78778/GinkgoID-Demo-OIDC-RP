@@ -1,0 +1,13 @@
+*
+!go.mod
+!go.sum
+!src/
+!src/**
+!docs/
+!docs/article.go
+!docs/RP-Demo-服务协议.md
+src/**/*_test.go
+**/.env*
+**/secrets/
+**/data/
+**/*.db*

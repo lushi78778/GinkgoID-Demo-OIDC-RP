@@ -1,0 +1,36 @@
+name: oidc-rp
+
+services:
+  demo:
+    build: .
+    init: true
+    restart: unless-stopped
+    read_only: true
+    stop_grace_period: 20s
+    mem_limit: 256m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    environment:
+      OIDC_DEMO_CONFIG_FILE: /run/ginkgoid-rp/config.env
+    ports:
+      - "127.0.0.1:${OIDC_DEMO_HOST_PORT:-8081}:8080"
+    volumes:
+      - demo-data:/data
+      - type: bind
+        source: ./.env
+        target: /run/ginkgoid-rp/config.env
+        read_only: true
+        bind:
+          create_host_path: false
+volumes:
+  demo-data:
