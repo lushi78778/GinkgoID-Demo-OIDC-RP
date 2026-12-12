@@ -275,12 +275,7 @@ func (d *demo) routes(host string) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		formAction := "'self'"
-		if r.URL.Path == "/" && d.issuer != "" {
-			// 浏览器也可能对表单 POST 后的 303 跳转应用 form-action。
-			formAction += " " + d.issuer
-		}
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action "+formAction)
+		w.Header().Set("Content-Security-Policy", demoCSP+"; form-action 'self'")
 		if r.Host != host {
 			http.Error(w, "请使用已登记的 Demo HTTPS 地址", http.StatusBadRequest)
 			return
@@ -510,6 +505,8 @@ func (d *demo) userProfile(ctx context.Context, code string, flow loginFlow) (*a
 //go:embed templates/*.html static/*
 var pageFS embed.FS
 
+const demoCSP = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+
 var page = template.Must(template.ParseFS(pageFS, "templates/index.html"))
 
 func (d *demo) render(w http.ResponseWriter, status int, user *profile, message, logoutCSRF string) {
@@ -526,6 +523,14 @@ func (d *demo) render(w http.ResponseWriter, status int, user *profile, message,
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	// 表单导航在 no-referrer 策略下会把 Origin 序列化为 null。页面只公开站点来源，保留 POST 的同源校验。
+	w.Header().Set("Referrer-Policy", "strict-origin")
+	formAction := "'self'"
+	if d.issuer != "" {
+		// 首页与错误页复用登录表单，浏览器可能对 POST 后的跳转继续应用 form-action。
+		formAction += " " + d.issuer
+	}
+	w.Header().Set("Content-Security-Policy", demoCSP+"; form-action "+formAction)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(buf.Bytes())

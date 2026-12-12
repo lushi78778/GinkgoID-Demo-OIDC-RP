@@ -407,7 +407,7 @@ func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 	if getRes.Code != http.StatusOK {
 		t.Fatalf("GET / status = %d", getRes.Code)
 	}
-	if getRes.Header().Get("X-Frame-Options") != "DENY" || getRes.Header().Get("Referrer-Policy") != "no-referrer" {
+	if getRes.Header().Get("X-Frame-Options") != "DENY" || getRes.Header().Get("Referrer-Policy") != "strict-origin" {
 		t.Fatalf("missing security headers: XFO=%q RP=%q", getRes.Header().Get("X-Frame-Options"), getRes.Header().Get("Referrer-Policy"))
 	}
 	if !strings.Contains(getRes.Header().Get("Content-Security-Policy"), "form-action 'self' https://id.example.org") {
@@ -415,7 +415,7 @@ func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 	}
 	style := httptest.NewRecorder()
 	router.ServeHTTP(style, httptest.NewRequest(http.MethodGet, "https://"+host+"/static/app.css", nil))
-	if style.Code != http.StatusOK || !strings.HasPrefix(style.Header().Get("Content-Type"), "text/css") ||
+	if style.Code != http.StatusOK || style.Header().Get("Referrer-Policy") != "no-referrer" || !strings.HasPrefix(style.Header().Get("Content-Type"), "text/css") ||
 		!strings.Contains(style.Body.String(), ".site-nav") {
 		t.Fatalf("Demo 自带样式未正确返回: status=%d, content-type=%q", style.Code, style.Header().Get("Content-Type"))
 	}
@@ -431,6 +431,7 @@ func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 	}{
 		{http.MethodGet, "", http.StatusMethodNotAllowed},
 		{http.MethodPost, "", http.StatusForbidden},
+		{http.MethodPost, "null", http.StatusForbidden},
 		{http.MethodPost, "https://elsewhere.example.org", http.StatusForbidden},
 	} {
 		res := httptest.NewRecorder()
@@ -441,6 +442,10 @@ func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 		router.ServeHTTP(res, req)
 		if res.Code != tt.status {
 			t.Errorf("%s /login origin=%q: status=%d, want %d", tt.method, tt.origin, res.Code, tt.status)
+		}
+		if tt.status == http.StatusForbidden && (!strings.Contains(res.Header().Get("Content-Security-Policy"), "form-action 'self' https://id.example.org") ||
+			res.Header().Get("Referrer-Policy") != "strict-origin") {
+			t.Error("登录错误页应保留可用的重试表单策略")
 		}
 	}
 }
