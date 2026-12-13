@@ -2,26 +2,18 @@
 package docs
 
 import (
-	"bytes"
 	_ "embed"
 	"html/template"
-
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/parser"
 )
 
-//go:embed RP-Demo-服务协议.md
-var termsMarkdown []byte
+// TermsRevision 只随协议正文修订更新，重新构建或重启不会改变版本。
+const TermsRevision = "2026-12-13"
 
-// RenderTerms 渲染服务协议正文，页面模板负责标题和部署信息。
-func RenderTerms() (template.HTML, error) {
-	_, body, _ := bytes.Cut(termsMarkdown, []byte("\n"))
-	var rendered bytes.Buffer
-	markdown := goldmark.New(goldmark.WithExtensions(extension.Table), goldmark.WithParserOptions(parser.WithAutoHeadingID()))
-	if err := markdown.Convert(body, &rendered); err != nil {
-		return "", err
-	}
-	// Goldmark 默认阻止原生 HTML 和危险 URL。
-	return template.HTML(rendered.String()), nil
-}
+//go:generate go run ./generate
+
+// 仅信任由仓库内 Markdown 生成的正文。部署配置仍由 html/template 转义。
+//
+//go:embed terms.html
+var terms string
+
+func TermsBody() template.HTML { return template.HTML(terms) }

@@ -29,6 +29,8 @@ code { font: 0.9em ui-monospace, monospace; overflow-wrap: anywhere; }
 
 .shell { width: 100%; max-width: 64rem; margin-inline: auto; padding-inline: 1.25rem; }
 .site-header { border-bottom: 1px solid var(--line); }
+.release { color: var(--muted); }
+.release code { font-size: 0.8125rem; }
 .site-footer { border-top: 1px solid var(--line); }
 .site-nav {
   display: flex;
@@ -88,3 +90,7 @@ code { font: 0.9em ui-monospace, monospace; overflow-wrap: anywhere; }
   .page-title { font-size: 1.875rem; }
   .details-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.policy-body ul { padding-inline-start: 1.4rem; }
+.policy-body li + li { margin-top: 0.625rem; }
+.policy-body li::marker { color: var(--brand); }

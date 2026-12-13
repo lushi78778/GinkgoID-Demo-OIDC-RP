@@ -10,7 +10,7 @@ require (
 	modernc.org/sqlite v1.46.2
 )
 
-require github.com/go-jose/go-jose/v4 v4.1.8
+require github.com/go-jose/go-jose/v4 v4.1.8 // indirect
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

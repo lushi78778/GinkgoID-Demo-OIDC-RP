@@ -11,3 +11,5 @@ src/**/*_test.go
 **/secrets/
 **/data/
 **/*.db*
+!docs/generate/
+!docs/generate/main.go

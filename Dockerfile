@@ -4,6 +4,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY src ./src
 COPY docs ./docs
+RUN go generate ./docs
 RUN CGO_ENABLED=0 go build -trimpath -o /out/ginkgoid-rp ./src
 
 FROM debian:bookworm-slim

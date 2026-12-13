@@ -70,3 +70,11 @@ func TestDemoReadsPrivateProjectConfig(t *testing.T) {
 		t.Fatalf("应拒绝其他用户可读的配置: %v", err)
 	}
 }
+
+func TestDemoRejectsInvalidPort(t *testing.T) {
+	for _, port := range []string{"invalid", "0", "65536"} {
+		if _, err := loadDemoConfig(flag.NewFlagSet("demo", flag.ContinueOnError), []string{"-port", port}, func(string) (string, bool) { return "", false }); err == nil {
+			t.Fatalf("应拒绝无效端口 %q", port)
+		}
+	}
+}

@@ -1,7 +1,8 @@
-package main
+package dao
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -10,8 +11,14 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/lushi78778/GinkgoID-Demo-OIDC-RP/src/internal/model"
 	_ "modernc.org/sqlite"
 )
+
+type Repository struct {
+	DB          *sql.DB
+	TokenCipher cipher.AEAD
+}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS login_flows (
@@ -37,18 +44,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 ) STRICT;
 `
 
-type flowLimitError struct {
-	retryAfterSeconds int64
+type FlowLimitError struct {
+	RetryAfterSeconds int64
 }
 
 const (
-	loginFlowLimit   = 48
-	renewalFlowLimit = 16
+	LoginFlowLimit   = 48
+	RenewalFlowLimit = 16
 )
 
-func (e *flowLimitError) Error() string { return "待完成的 Demo 登录已达上限" }
+func (e *FlowLimitError) Error() string { return "待完成的 Demo 登录已达上限" }
 
-func openDatabase(ctx context.Context, path string) (*sql.DB, error) {
+func OpenDatabase(ctx context.Context, path string) (*sql.DB, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
@@ -109,39 +116,39 @@ PRAGMA user_version = 1;
 	return tx.Commit()
 }
 
-func cookieDigest(cookie string) []byte {
+func CookieDigest(cookie string) []byte {
 	sum := sha256.Sum256([]byte(cookie))
 	return sum[:]
 }
 
-func (d *demo) saveFlow(ctx context.Context, key, oldKey string, flow loginFlow, now time.Time) error {
-	tx, err := d.db.BeginTx(ctx, nil)
+func (d *Repository) SaveFlow(ctx context.Context, key, oldKey string, flow model.LoginFlow, now time.Time) error {
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM login_flows WHERE expires_at <= ? OR cookie_digest = ?", now.Unix(), cookieDigest(oldKey)); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM login_flows WHERE expires_at <= ? OR cookie_digest = ?", now.Unix(), CookieDigest(oldKey)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at <= ?", now.Unix()); err != nil {
 		return err
 	}
-	if len(flow.renewalSession) == 0 {
+	if len(flow.RenewalSession) == 0 {
 		// 普通登录满额时清理最早过期的待办，为本次登录留位，续期不参与淘汰。
 		if _, err := tx.ExecContext(ctx, `DELETE FROM login_flows WHERE cookie_digest IN (
 			SELECT cookie_digest FROM login_flows WHERE renewal_session IS NULL
-			ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?)`, loginFlowLimit-1); err != nil {
+			ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?)`, LoginFlowLimit-1); err != nil {
 			return err
 		}
 	} else {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM login_flows WHERE renewal_session = ?`, flow.renewalSession); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM login_flows WHERE renewal_session = ?`, flow.RenewalSession); err != nil {
 			return err
 		}
 	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO login_flows (cookie_digest, state, nonce, verifier, expires_at, renewal_session)
 	SELECT ?, ?, ?, ?, ?, ? WHERE ? OR (SELECT COUNT(*) FROM login_flows WHERE renewal_session IS NOT NULL) < ?
-	`, cookieDigest(key), flow.state, flow.nonce, flow.verifier, flow.expiresAt.Unix(), flow.renewalSession, len(flow.renewalSession) == 0, renewalFlowLimit)
+	`, CookieDigest(key), flow.State, flow.Nonce, flow.Verifier, flow.ExpiresAt.Unix(), flow.RenewalSession, len(flow.RenewalSession) == 0, RenewalFlowLimit)
 	if err != nil {
 		return err
 	}
@@ -154,22 +161,22 @@ INSERT INTO login_flows (cookie_digest, state, nonce, verifier, expires_at, rene
 		if err := tx.QueryRowContext(ctx, "SELECT MIN(expires_at) FROM login_flows WHERE renewal_session IS NOT NULL").Scan(&nextExpiry); err != nil {
 			return err
 		}
-		return &flowLimitError{retryAfterSeconds: max(1, nextExpiry-now.Unix())}
+		return &FlowLimitError{RetryAfterSeconds: max(1, nextExpiry-now.Unix())}
 	}
 	return tx.Commit()
 }
 
-func (d *demo) consumeFlow(ctx context.Context, cookie, state string, now time.Time) (loginFlow, error) {
-	var flow loginFlow
-	err := d.db.QueryRowContext(ctx, `
+func (d *Repository) ConsumeFlow(ctx context.Context, cookie, state string, now time.Time) (model.LoginFlow, error) {
+	var flow model.LoginFlow
+	err := d.DB.QueryRowContext(ctx, `
 DELETE FROM login_flows WHERE cookie_digest = ? AND state = ? AND expires_at > ?
 RETURNING nonce, verifier, renewal_session
-`, cookieDigest(cookie), state, now.Unix()).Scan(&flow.nonce, &flow.verifier, &flow.renewalSession)
+`, CookieDigest(cookie), state, now.Unix()).Scan(&flow.Nonce, &flow.Verifier, &flow.RenewalSession)
 	return flow, err
 }
 
-func (d *demo) saveSession(ctx context.Context, key, oldKey string, user authenticatedUser, expires time.Time) error {
-	tx, err := d.db.BeginTx(ctx, nil)
+func (d *Repository) SaveSession(ctx context.Context, key, oldKey string, user model.AuthenticatedUser, expires time.Time) error {
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -181,40 +188,41 @@ ON CONFLICT (issuer, subject) DO UPDATE SET username = excluded.username
 		return err
 	}
 	if oldKey != "" {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE cookie_digest = ?", cookieDigest(oldKey)); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE cookie_digest = ?", CookieDigest(oldKey)); err != nil {
 			return err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO sessions (cookie_digest, issuer, subject, auth_time, expires_at, access_ciphertext, access_expires_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
-`, cookieDigest(key), user.Issuer, user.Subject, user.authTime, expires.Unix(),
-		d.tokenCipher.Seal(nil, nil, []byte(user.token.AccessToken), cookieDigest(key)), user.token.Expiry.Unix()); err != nil {
+`, CookieDigest(key), user.Issuer, user.Subject, user.AuthTimestamp, expires.Unix(),
+		d.TokenCipher.Seal(nil, nil, []byte(user.AccessToken), CookieDigest(key)), user.TokenExpiry.Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func (d *demo) loadSession(ctx context.Context, key string, now time.Time) (*demoSession, error) {
-	var user demoSession
-	err := d.db.QueryRowContext(ctx, `
+// LoadSession 在持久化边界解密。Cookie 摘要同时作为关联数据，密文不能跨会话互换。
+func (d *Repository) LoadSession(ctx context.Context, key string, now time.Time) (*model.DemoSession, []byte, error) {
+	var user model.DemoSession
+	var ciphertext []byte
+	err := d.DB.QueryRowContext(ctx, `
 SELECT u.username, u.issuer, u.subject, s.auth_time, s.access_ciphertext, s.access_expires_at
 FROM sessions s JOIN users u USING (issuer, subject)
 WHERE s.cookie_digest = ? AND s.expires_at > ?
-`, cookieDigest(key), now.Unix()).Scan(&user.Username, &user.Issuer, &user.Subject, &user.authTime, &user.tokenCiphertext, &user.tokenExpiresAt)
+`, CookieDigest(key), now.Unix()).Scan(&user.Username, &user.Issuer, &user.Subject, &user.AuthTimestamp, &ciphertext, &user.TokenExpiresAt)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if user.authTime > 0 {
-		t := time.Unix(user.authTime, 0).In(time.FixedZone("UTC+8", 8*60*60))
-		user.AuthTime = t.Format("2006-01-02 15:04:05")
-		user.AuthTimeRFC3339 = t.Format(time.RFC3339)
+	token, err := d.TokenCipher.Open(nil, nil, ciphertext, CookieDigest(key))
+	if err != nil {
+		return nil, nil, model.ErrDemoSessionInvalid
 	}
-	return &user, nil
+	return &user, token, nil
 }
 
-func (d *demo) renewSession(ctx context.Context, key string, user authenticatedUser, now time.Time) error {
-	tx, err := d.db.BeginTx(ctx, nil)
+func (d *Repository) RenewSession(ctx context.Context, key string, user model.AuthenticatedUser, now time.Time) error {
+	tx, err := d.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -222,8 +230,8 @@ func (d *demo) renewSession(ctx context.Context, key string, user authenticatedU
 	res, err := tx.ExecContext(ctx, `
 UPDATE sessions SET access_ciphertext = ?, access_expires_at = ?, auth_time = ?
 WHERE cookie_digest = ? AND issuer = ? AND subject = ? AND expires_at > ?
-`, d.tokenCipher.Seal(nil, nil, []byte(user.token.AccessToken), cookieDigest(key)),
-		user.token.Expiry.Unix(), user.authTime, cookieDigest(key), user.Issuer, user.Subject, now.Unix())
+`, d.TokenCipher.Seal(nil, nil, []byte(user.AccessToken), CookieDigest(key)),
+		user.TokenExpiry.Unix(), user.AuthTimestamp, CookieDigest(key), user.Issuer, user.Subject, now.Unix())
 	if err != nil {
 		return err
 	}
@@ -232,10 +240,15 @@ WHERE cookie_digest = ? AND issuer = ? AND subject = ? AND expires_at > ?
 		return err
 	}
 	if n != 1 {
-		return errDemoSessionInvalid
+		return model.ErrDemoSessionInvalid
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE users SET username = ? WHERE issuer = ? AND subject = ?", user.Username, user.Issuer, user.Subject); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (d *Repository) DeleteSession(ctx context.Context, digest []byte) error {
+	_, err := d.DB.ExecContext(ctx, "DELETE FROM sessions WHERE cookie_digest = ?", digest)
+	return err
 }

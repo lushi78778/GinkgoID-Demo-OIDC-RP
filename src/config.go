@@ -11,22 +11,18 @@ import (
 	"strings"
 
 	"github.com/joho/godotenv"
+	"github.com/lushi78778/GinkgoID-Demo-OIDC-RP/src/internal/model"
 )
 
 // demoConfig 集中管理接入信息、监听和公开说明。命令行选项沿用旧名称。
-type demoPublicAccount struct {
-	Username string
-	Password string
-}
-
 type demoConfig struct {
 	Issuer, ClientID          string
 	PublicURL, Listen, DBPath string
 	ClientSecretB64           string
 	TLSCertB64, TLSKeyB64     string
 	Port                      int
-	Terms                     demoTermsInfo
-	PublicAccount             demoPublicAccount
+	Terms                     model.TermsInfo
+	PublicAccount             model.PublicAccount
 }
 
 func readDemoConfigFile(path string) (map[string]string, error) {
@@ -79,13 +75,13 @@ func loadDemoConfig(flags *flag.FlagSet, args []string, lookup func(string) (str
 		return demoConfig{}, errors.New("本机 HTTPS 端口必须是 1 至 65535 的整数")
 	}
 	cfg.Port = parsedPort
-	cfg.Terms = demoTermsInfo{
+	cfg.Terms = model.TermsInfo{
 		Operator:     env("OIDC_DEMO_OPERATOR", ""),
 		Contact:      env("OIDC_DEMO_CONTACT_EMAIL", ""),
-		Version:      env("OIDC_DEMO_TERMS_VERSION", "local-draft"),
+		Version:      env("OIDC_DEMO_TERMS_VERSION", "auto"),
 		Distribution: env("OIDC_DEMO_PRIVACY_DISTRIBUTION", ""),
 	}
-	cfg.PublicAccount = demoPublicAccount{
+	cfg.PublicAccount = model.PublicAccount{
 		Username: env("OIDC_DEMO_PUBLIC_USERNAME", ""),
 		Password: env("OIDC_DEMO_PUBLIC_PASSWORD", ""),
 	}

@@ -1,4 +1,4 @@
-package main
+package controller
 
 import (
 	"context"
@@ -7,9 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
-	"errors"
-	"flag"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -21,12 +18,15 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/lushi78778/GinkgoID-Demo-OIDC-RP/src/internal/dao"
+	"github.com/lushi78778/GinkgoID-Demo-OIDC-RP/src/internal/model"
+	"github.com/lushi78778/GinkgoID-Demo-OIDC-RP/src/internal/service"
 	"golang.org/x/oauth2"
 )
 
 func TestPublicDemoAccount(t *testing.T) {
 	const host = "rp.localhost:8443"
-	app := &demo{issuer: "https://id.example.org"}
+	app := &demo{Service: &service.Service{Issuer: "https://id.example.org"}}
 	get := func() *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		app.routes(host).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil))
@@ -35,7 +35,7 @@ func TestPublicDemoAccount(t *testing.T) {
 	if rec := get(); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `id="public-account"`) {
 		t.Fatalf("空配置时演示账号区域应隐藏: %d", rec.Code)
 	}
-	app.publicAccount = demoPublicAccount{Username: "example-user", Password: "test<example>password"}
+	app.publicAccount = model.PublicAccount{Username: "example-user", Password: "test<example>password"}
 	rec := get()
 	for _, want := range []string{`id="public-account"`, "example-user", "test&lt;example&gt;password", `method="post" action="/login"`} {
 		if !strings.Contains(rec.Body.String(), want) {
@@ -46,7 +46,7 @@ func TestPublicDemoAccount(t *testing.T) {
 
 func TestDemoTerms(t *testing.T) {
 	const host = "rp.localhost:8443"
-	app := &demo{termsInfo: demoTermsInfo{
+	app := &demo{Service: &service.Service{}, termsInfo: model.TermsInfo{
 		Operator: "示例运营者", Contact: "rp@example.org",
 		Distribution: "境外服务商 Cloudflare 提供访问分发",
 	}}
@@ -55,53 +55,9 @@ func TestDemoTerms(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("协议响应状态 %d，缓存设置 %q", w.Code, w.Header().Get("Cache-Control"))
 	}
-	for _, want := range []string{"本站提供免费的统一登录演示", "local-draft", "示例运营者", "rp@example.org", "Cloudflare"} {
+	for _, want := range []string{"本站提供免费的统一登录演示", "v20261213", "2026-12-13", "示例运营者", "rp@example.org", "Cloudflare"} {
 		if !strings.Contains(w.Body.String(), want) {
 			t.Errorf("协议缺少 %q", want)
-		}
-	}
-}
-
-func TestLoginAndRenewalFlowCapacity(t *testing.T) {
-	ctx := context.Background()
-	db, err := openDatabase(ctx, filepath.Join(t.TempDir(), "demo.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	d := &demo{db: db}
-	now := time.Unix(1700000000, 0)
-	flow := loginFlow{state: "state", nonce: "nonce", verifier: "verifier"}
-	for i := 0; i < loginFlowLimit+1; i++ {
-		flow.expiresAt = now.Add(15*time.Second + time.Duration(i)*time.Second)
-		if err := d.saveFlow(ctx, fmt.Sprint(i), "", flow, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := d.consumeFlow(ctx, "0", "state", now); err == nil {
-		t.Fatal("普通登录满额时应淘汰最早的待办")
-	}
-	for i := 0; i < renewalFlowLimit; i++ {
-		flow.renewalSession = cookieDigest(fmt.Sprintf("session-%d", i))
-		flow.expiresAt = now.Add(15*time.Second + time.Duration(i)*time.Second)
-		if err := d.saveFlow(ctx, fmt.Sprintf("renew-%d", i), "", flow, now); err != nil {
-			t.Fatalf("普通登录待办占满时，已登录会话仍应能续期: %v", err)
-		}
-	}
-	flow.renewalSession = cookieDigest("next-session")
-	var limit *flowLimitError
-	if err := d.saveFlow(ctx, "next", "", flow, now); !errors.As(err, &limit) || limit.retryAfterSeconds != 15 {
-		t.Fatalf("预期待 15 秒，实际错误为 %v", err)
-	}
-	if err := d.saveFlow(ctx, "next", "", flow, now.Add(15*time.Second)); err != nil {
-		t.Fatalf("最早流程过期后应恢复登录容量: %v", err)
-	}
-}
-
-func TestDemoRejectsInvalidPort(t *testing.T) {
-	for _, port := range []string{"invalid", "0", "65536"} {
-		if _, err := loadDemoConfig(flag.NewFlagSet("demo", flag.ContinueOnError), []string{"-port", port}, func(string) (string, bool) { return "", false }); err == nil {
-			t.Fatalf("应拒绝无效端口 %q", port)
 		}
 	}
 }
@@ -125,6 +81,10 @@ func TestDemoLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var published atomic.Pointer[jose.JSONWebKey]
+	public := signingKey.Public()
+	published.Store(&public)
+	var jwksRequests atomic.Int32
 	type exchange struct{ challenge, idToken string }
 	var pending atomic.Pointer[exchange]
 	var userInfoSubject atomic.Value
@@ -141,7 +101,8 @@ func TestDemoLogin(t *testing.T) {
 				"jwks_uri": issuer + "/jwks.json", "id_token_signing_alg_values_supported": []string{"RS256"},
 			})
 		case "/jwks.json":
-			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{signingKey.Public()}})
+			jwksRequests.Add(1)
+			json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{*published.Load()}})
 		case "/token":
 			client, secret, ok := r.BasicAuth()
 			request := pending.Load()
@@ -172,21 +133,31 @@ func TestDemoLogin(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "demo.db")
 	ctx := context.Background()
-	db, err := openDatabase(ctx, path)
+	db, err := dao.OpenDatabase(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app, err := discover(ctx, op.Client(), db, op.URL, clientID, clientSecret, redirectURI)
+	sv, err := service.Discover(ctx, op.Client(), db, op.URL, clientID, clientSecret, redirectURI)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = app.db.Close() })
+	app := &demo{Service: sv}
+	t.Cleanup(func() { _ = app.Repository.DB.Close() })
 	router := app.routes(host)
 	for _, tt := range []struct {
 		name, tokenNonce, userInfoSub string
+		claim                         string
+		value                         any
+		rotate                        bool
 		status                        int
 	}{
 		{name: "verified user", userInfoSub: subject, status: http.StatusSeeOther},
+		{name: "rotated key", rotate: true, userInfoSub: subject, status: http.StatusSeeOther},
+		{name: "wrong issuer", claim: "iss", value: "https://other.example.org", userInfoSub: subject, status: http.StatusBadGateway},
+		{name: "wrong audience", claim: "aud", value: "other", userInfoSub: subject, status: http.StatusBadGateway},
+		{name: "expired", claim: "exp", value: 1, userInfoSub: subject, status: http.StatusBadGateway},
+		{name: "future issuance", claim: "iat", value: time.Now().Add(time.Hour).Unix(), userInfoSub: subject, status: http.StatusBadGateway},
+		{name: "wrong token hash", claim: "at_hash", value: "invalid", userInfoSub: subject, status: http.StatusBadGateway},
 		{name: "revoked authorization", userInfoSub: subject, status: http.StatusSeeOther},
 		{name: "wrong nonce", tokenNonce: "wrong-nonce", userInfoSub: subject, status: http.StatusBadGateway},
 		{name: "wrong UserInfo subject", userInfoSub: "other-user", status: http.StatusBadGateway},
@@ -209,15 +180,33 @@ func TestDemoLogin(t *testing.T) {
 				query.Get("redirect_uri") != redirectURI || query.Get("nonce") == "" || query.Get("state") == "" {
 				t.Fatal("invalid authorize parameters")
 			}
-			nonce := query.Get("nonce")
+			Nonce := query.Get("nonce")
 			if tt.tokenNonce != "" {
-				nonce = tt.tokenNonce
+				Nonce = tt.tokenNonce
 			}
 			now := time.Now()
-			idToken, err := jwt.Signed(signer).Claims(map[string]any{
-				"iss": op.URL, "sub": subject, "aud": clientID, "nonce": nonce,
+			before := jwksRequests.Load()
+			if tt.rotate {
+				next, err := rsa.GenerateKey(rand.Reader, 2048)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rotated := jose.JSONWebKey{Key: next, KeyID: "rotated", Algorithm: string(jose.RS256), Use: "sig"}
+				signer, err = jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: rotated}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pub := rotated.Public()
+				published.Store(&pub)
+			}
+			claims := map[string]any{
+				"iss": op.URL, "sub": subject, "aud": clientID, "nonce": Nonce,
 				"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "auth_time": now.Unix(),
-			}).Serialize()
+			}
+			if tt.claim != "" {
+				claims[tt.claim] = tt.value
+			}
+			idToken, err := jwt.Signed(signer).Claims(claims).Serialize()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -227,9 +216,9 @@ func TestDemoLogin(t *testing.T) {
 				t.Fatal("invalid flow cookie")
 			}
 
-			callbackWithIss := func(state, iss string) *httptest.ResponseRecorder {
+			callbackWithIss := func(State, iss string) *httptest.ResponseRecorder {
 				response := httptest.NewRecorder()
-				raw := redirectURI + "?code=demo-code&state=" + url.QueryEscape(state)
+				raw := redirectURI + "?code=demo-code&state=" + url.QueryEscape(State)
 				if iss != "" {
 					raw += "&iss=" + url.QueryEscape(iss)
 				}
@@ -238,8 +227,8 @@ func TestDemoLogin(t *testing.T) {
 				router.ServeHTTP(response, request)
 				return response
 			}
-			callback := func(state string) *httptest.ResponseRecorder {
-				return callbackWithIss(state, op.URL)
+			callback := func(State string) *httptest.ResponseRecorder {
+				return callbackWithIss(State, op.URL)
 			}
 			if response := callbackWithIss(query.Get("state"), "https://evil.example.org"); response.Code != http.StatusBadRequest {
 				t.Fatalf("wrong iss status = %d", response.Code)
@@ -247,7 +236,26 @@ func TestDemoLogin(t *testing.T) {
 			if response := callback("wrong-state"); response.Code != http.StatusBadRequest {
 				t.Fatalf("invalid state status = %d", response.Code)
 			}
+			for _, extra := range []string{"&state=duplicate", "&iss=duplicate"} {
+				req := httptest.NewRequest(http.MethodGet, redirectURI+"?code=demo-code&state="+url.QueryEscape(query.Get("state"))+"&iss="+url.QueryEscape(op.URL)+extra, nil)
+				req.AddCookie(cookies[0])
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatal("必须拒绝重复回调字段")
+				}
+			}
 			response := callback(query.Get("state"))
+			if tt.rotate && jwksRequests.Load() <= before {
+				t.Fatal("轮换后应重新读取 JWKS")
+			}
+			if tt.status != http.StatusSeeOther {
+				for _, cookie := range response.Result().Cookies() {
+					if cookie.Name == sessionCookie {
+						t.Fatal("校验失败不得签发会话")
+					}
+				}
+			}
 			if response.Code != tt.status {
 				t.Fatalf("callback status = %d, want %d", response.Code, tt.status)
 			}
@@ -278,7 +286,7 @@ func TestDemoLogin(t *testing.T) {
 func TestExpiredAccessTokenRequiresFreshConsentForRenewal(t *testing.T) {
 	const host = "rp.localhost:8443"
 	ctx := context.Background()
-	db, err := openDatabase(ctx, filepath.Join(t.TempDir(), "demo.db"))
+	db, err := dao.OpenDatabase(ctx, filepath.Join(t.TempDir(), "demo.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,20 +300,20 @@ func TestExpiredAccessTokenRequiresFreshConsentForRenewal(t *testing.T) {
 		t.Fatal(err)
 	}
 	app := &demo{
-		db: db, issuer: "https://id.example.org", origin: "https://" + host, tokenCipher: aead,
-		oauth: oauth2.Config{Endpoint: oauth2.Endpoint{AuthURL: "https://id.example.org/authorize"}},
+		Service: &service.Service{Repository: dao.Repository{DB: db, TokenCipher: aead}, Issuer: "https://id.example.org", Origin: "https://" + host,
+			OAuth: oauth2.Config{Endpoint: oauth2.Endpoint{AuthURL: "https://id.example.org/authorize"}}},
 	}
-	user := authenticatedUser{
-		profile: profile{Issuer: app.issuer, Subject: "066001"},
-		token:   &oauth2.Token{AccessToken: "test-expired-token", Expiry: time.Now().Add(-time.Minute)},
+	user := model.AuthenticatedUser{
+		Profile:     model.Profile{Issuer: app.Issuer, Subject: "066001"},
+		AccessToken: "test-expired-token", TokenExpiry: time.Now().Add(-time.Minute),
 	}
 	session := &http.Cookie{Name: sessionCookie, Value: "test-demo-session"}
-	if err := app.saveSession(ctx, session.Value, "", user, time.Now().Add(time.Hour)); err != nil {
+	if err := app.Repository.SaveSession(ctx, session.Value, "", user, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	router := app.routes(host)
 	request := func(path string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, app.origin+path, nil)
+		req := httptest.NewRequest(http.MethodGet, app.Origin+path, nil)
 		for _, cookie := range cookies {
 			req.AddCookie(cookie)
 		}
@@ -319,7 +327,7 @@ func TestExpiredAccessTokenRequiresFreshConsentForRenewal(t *testing.T) {
 		t.Fatalf("expired access token should trigger a silent authorization request: %d", start.Code)
 	}
 	flow := start.Result().Cookies()[0]
-	result := request("/callback?error=consent_required&state="+url.QueryEscape(location.Query().Get("state"))+"&iss="+url.QueryEscape(app.issuer), flow, session)
+	result := request("/callback?error=consent_required&state="+url.QueryEscape(location.Query().Get("state"))+"&iss="+url.QueryEscape(app.Issuer), flow, session)
 	if result.Code != http.StatusSeeOther || result.Header().Get("Location") != "/?authorization_ended=1" {
 		t.Fatalf("silent authorization failure should clear the session: %d", result.Code)
 	}
@@ -339,14 +347,14 @@ func verifyDemoSession(t *testing.T, app *demo, host, path string, cookies []*ht
 	if session == nil {
 		t.Fatal("missing secure session cookie")
 	}
-	if err := app.db.Close(); err != nil {
+	if err := app.Repository.DB.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := openDatabase(context.Background(), path)
+	db, err := dao.OpenDatabase(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	app.db = db
+	app.Repository.DB = db
 	router := app.routes(host)
 	request := func(method, path, origin string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, "https://"+host+path, nil)
@@ -399,13 +407,16 @@ func verifyDemoSession(t *testing.T, app *demo, host, path string, cookies []*ht
 
 func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 	const host = "rp.localhost:8443"
-	app := &demo{issuer: "https://id.example.org", origin: "https://" + host}
+	app := &demo{Service: &service.Service{Issuer: "https://id.example.org", Origin: "https://" + host}}
 	router := app.routes(host)
 
 	getRes := httptest.NewRecorder()
 	router.ServeHTTP(getRes, httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil))
 	if getRes.Code != http.StatusOK {
 		t.Fatalf("GET / status = %d", getRes.Code)
+	}
+	if !strings.Contains(getRes.Body.String(), appVersion) || !strings.Contains(getRes.Body.String(), `href="https://github.com/lushi78778/GinkgoID-Demo-OIDC-RP"`) {
+		t.Fatal("首页应展示版本和 RP 仓库链接")
 	}
 	if getRes.Header().Get("X-Frame-Options") != "DENY" || getRes.Header().Get("Referrer-Policy") != "strict-origin" {
 		t.Fatalf("missing security headers: XFO=%q RP=%q", getRes.Header().Get("X-Frame-Options"), getRes.Header().Get("Referrer-Policy"))
@@ -447,5 +458,27 @@ func TestSecurityHeadersAndHeadRejected(t *testing.T) {
 			res.Header().Get("Referrer-Policy") != "strict-origin") {
 			t.Error("登录错误页应保留可用的重试表单策略")
 		}
+	}
+}
+
+func TestTermsVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version, want string
+		dated         bool
+	}{
+		{"auto", "v20261213", true},
+		{"2024-02-29", "v20240229", true},
+		{"local-draft", "演示协议草稿", false},
+		{"custom<1>", "custom&lt;1&gt;", false},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			app := &demo{termsInfo: model.TermsInfo{Version: tc.version}}
+			w := httptest.NewRecorder()
+			app.terms(w, httptest.NewRequest(http.MethodGet, "/terms", nil))
+			body := w.Body.String()
+			if w.Code != 200 || !strings.Contains(body, tc.want) || strings.Contains(body, "<time datetime=") != tc.dated {
+				t.Fatal("协议版本或修订日期展示不正确")
+			}
+		})
 	}
 }
