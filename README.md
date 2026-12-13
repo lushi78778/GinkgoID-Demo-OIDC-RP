@@ -1,6 +1,8 @@
 # GinkgoID Demo OIDC RP
 
-用 Go 实现的 **OpenID Connect 接入站（RP）**。登记一个回调地址，即可体验 GinkgoID 登录、用户授权、跨站会话复用，以及接入方退出和授权失效后的行为。
+这是一个独立运行的 Go 接入站。它通过 GinkgoID 登录，在自己的 SQLite 库中关联用户并建立本站会话。你可以用它验证 OP 的授权流程，也可以沿着回调处理代码了解如何为自己的服务接入 OIDC。
+
+**v0.1.3-rc.1 候选版** · [分层实现、升级核对与依赖评估](docs/工程设计.md) · [版本变更](docs/CHANGELOG.md)
 
 [登记接入](#1-登记接入应用) · [填写配置](#2-填写项目配置) · [启动与验证](#3-启动并验证) · [登录时序](#4-登录时序) · [协议细节](#5-接入协议细节) · [开发与测试](#开发与测试)
 
@@ -59,7 +61,7 @@ docker compose config --quiet
 docker compose up -d --build
 ```
 
-将 Demo HTTPS 入口反代至默认的 `127.0.0.1:8081`，并传递原始 `Host`。反代访问日志记录路径和状态即可，避免保存回调查询串。SQLite 使用 Compose 的 `oidc-rp_demo-data` 卷。更新 `.env` 后，使用 `docker compose up -d --force-recreate` 重新加载。
+将 Demo HTTPS 入口反代至默认的 `127.0.0.1:8081`，并传递原始 `Host`。反代访问日志记录路径和状态即可，避免保存回调查询串。默认数据卷为 `oidc-rp_demo-data`。升级时先用 `docker compose ls` 核对原项目名，沿用原来的 `-p` 参数和数据卷，避免读到空库。更新 `.env` 后，使用 `docker compose up -d --force-recreate` 重新加载。
 
 ### 首次验证
 
@@ -143,18 +145,30 @@ Demo 的 **Access Token** 用于复核本站会话和读取 UserInfo，加密保
 
 ## 开发与测试
 
-```text
-src/               Go 实现、模板和静态资源
-test/
-  main.go          独立测试入口
-  testdata/src/    配置、OIDC 登录、续期和会话测试
-docs/              本站服务协议
-```
+| 跟踪一次登录 | 代码入口 |
+| --- | --- |
+| 读取私有配置、装配数据库和 HTTPS | [main](src/main.go) 与 [config](src/config.go) |
+| 解析 Cookie、表单、回调和页面响应 | [controller](src/internal/controller/http.go) |
+| 发起授权、消费流程和建立会话 | [service/flow](src/internal/service/flow.go) |
+| 发现远端、验签、核对用户和撤销状态 | [service/identity](src/internal/service/identity.go)、[service/session](src/internal/service/session.go) 与 [api/oidc](src/api/oidc/response.go) |
+| 关联身份、持久化流程和密文 | [model](src/internal/model/identity.go) 与 [dao](src/internal/dao/database.go) |
 
 ```sh
+gofmt -l src docs test
+go mod tidy -diff
 go run ./test -race -count=1
 go vet ./...
 CGO_ENABLED=0 go build -trimpath -o ginkgoid-rp ./src
 ```
 
 测试入口使用 Go overlay 将测试映射到对应源码包。HTTPS 集成测试会临时监听本机回环端口。Demo 的 `/terms` 使用本仓库的[服务协议](docs/RP-Demo-服务协议.md)。公开演示账号如需启用，只在私有 `.env` 填用于演示的 `OIDC_DEMO_PUBLIC_USERNAME` 和 `OIDC_DEMO_PUBLIC_PASSWORD`。
+
+修改服务协议后执行 `go generate ./docs`，将 Markdown 和生成的 `docs/terms.html` 一起纳入版本管理。常规构建无需生成步骤。请使用上面的测试入口，单独执行 `go test ./...` 会跳过放在 testdata 下的集成测试。
+
+发布前按[候选版本验收清单](docs/发布验收.md)核对构建、升级和真实登录。
+
+### 服务协议版本
+
+`OIDC_DEMO_TERMS_VERSION=auto` 按 [TermsRevision](docs/article.go) 记录的正文修订日期生成版本号。例如 `2026-12-13` 对应 `v20261213`。修订协议时同步更新日期并运行 `go generate ./docs`。部署或重启不改变协议版本，应用版本仍独立维护。
+
+自行维护协议的站点可以填写 `YYYY-MM-DD` 格式的日期。旧配置中的 `local-draft` 仍显示草稿提示，切换到自动版本时请显式改为 `auto`。对外开放前，请核对运营者、联系邮箱与数据处理地域及访问分发说明，确保与实际服务一致。

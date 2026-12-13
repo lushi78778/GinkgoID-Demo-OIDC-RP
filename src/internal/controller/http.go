@@ -30,8 +30,8 @@ func New(s *service.Service, host string, terms model.TermsInfo, account model.P
 	return (&demo{Service: s, termsInfo: terms, publicAccount: account}).routes(host)
 }
 
-// 未发布构建保留开发后缀，避免与正式标签混淆。
-const appVersion = "v0.1.3-dev"
+// 应用版本与候选标签保持一致，独立于协议修订日期。
+const appVersion = "v0.1.3-rc.1"
 
 const (
 	flowCookie    = "__Host-ginkgoid-demo"
