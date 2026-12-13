@@ -30,8 +30,8 @@ func New(s *service.Service, host string, terms model.TermsInfo, account model.P
 	return (&demo{Service: s, termsInfo: terms, publicAccount: account}).routes(host)
 }
 
-// 应用版本与候选标签保持一致，独立于协议修订日期。
-const appVersion = "v0.1.3-rc.1"
+// 应用版本与发布标签保持一致，独立于协议修订日期。
+const appVersion = "v0.1.3"
 
 const (
 	flowCookie    = "__Host-ginkgoid-demo"
